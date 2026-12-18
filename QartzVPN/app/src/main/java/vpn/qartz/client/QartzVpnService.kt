@@ -402,7 +402,10 @@ class QartzVpnService :
                 RouteSteer.tunnelAlive = probeOk
                 if (probeOk) {
                     fails = 0
-                    if (!connected) { connected = true; VpnState.set(VpnState.Stage.Connected, "") }
+                    if (!connected || VpnState.stage.value != VpnState.Stage.Connected) {
+                        connected = true
+                        VpnState.set(VpnState.Stage.Connected, "")
+                    }
                     // Периодически перечитываем /sub ЧЕРЕЗ туннель: сразу при коннекте (с ретраем раз
                     // в 60с при ошибке) и далее раз в ~6ч.
                     val now = System.currentTimeMillis()
@@ -979,9 +982,12 @@ class QartzVpnService :
                 pushDefaultInterface(listener, network)
 
             override fun onLost(network: Network) {
-                if (underlyingNetwork == network) underlyingNetwork = null
-                listener.updateDefaultInterface("", -1, false, false)
-                if (running) {
+                val wasUnderlying = (underlyingNetwork == network)
+                if (wasUnderlying) {
+                    underlyingNetwork = null
+                    listener.updateDefaultInterface("", -1, false, false)
+                }
+                if (running && wasUnderlying && currentUnderlyingNetwork() == null) {
                     sbLog("[qartz] сеть потеряна — держу TUN (kill switch) и жду возврата сети")
                     RouteSteer.tunnelAlive = false
                     VpnState.set(VpnState.Stage.Connecting, "ожидание сети…")

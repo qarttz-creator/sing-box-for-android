@@ -55,6 +55,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.InterfaceAddress
+import java.net.Proxy
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.concurrent.CancellationException
@@ -77,8 +78,73 @@ class QartzVpnService :
         private const val NOTIF_CHANNEL = "qartz-vpn"
         private const val NOTIF_ID = 1
 
+        private const val PROBE_MIN_BYTES = 65536
+        private const val PROBE_URL_PRIMARY = "https://speed.cloudflare.com/__down?bytes=65536"
+        private const val PROBE_URL_FALLBACK = "https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe"
+
         fun logFile(context: android.content.Context): java.io.File =
             java.io.File(context.filesDir, "box.log")
+    }
+
+    private fun isWantConnected(): Boolean =
+        getSharedPreferences("qartz_vpn_state", MODE_PRIVATE)
+            .getBoolean("want_connected", false)
+
+    private fun setWantConnected(v: Boolean) {
+        getSharedPreferences("qartz_vpn_state", MODE_PRIVATE)
+            .edit()
+            .putBoolean("want_connected", v)
+            .apply()
+    }
+
+    private fun isVpnPermissionFailure(error: Throwable): Boolean {
+        var cause: Throwable? = error
+        while (cause != null) {
+            val message = cause.message?.lowercase(java.util.Locale.ROOT).orEmpty()
+            if (
+                message.contains("vpn permission") ||
+                message.contains("not prepared") ||
+                message.contains("revoked") ||
+                message.contains("user did not grant")
+            ) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
+    }
+
+    private fun isNetworkStartFailure(error: Throwable): Boolean {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (
+                cause is java.net.SocketException ||
+                cause is java.net.SocketTimeoutException ||
+                cause is UnknownHostException
+            ) {
+                return true
+            }
+            val message = cause.message?.lowercase(java.util.Locale.ROOT).orEmpty()
+            if (
+                message.contains("no available network interface") ||
+                message.contains("network is unreachable") ||
+                message.contains("network unreachable") ||
+                message.contains("network is down") ||
+                message.contains("no route to host") ||
+                message.contains("connection refused") ||
+                message.contains("connection reset") ||
+                message.contains("timed out") ||
+                message.contains("timeout") ||
+                message.contains("temporary failure in name resolution") ||
+                message.contains("name or service not known") ||
+                message.contains("no such host") ||
+                message.contains("unable to resolve host")
+            ) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
     }
 
     // Force verbose logging into a file we can show in-app, whatever the pasted config says.
@@ -139,16 +205,23 @@ class QartzVpnService :
      *  sing-box (свежий проход urltest, выбор живого маршрута) → повтор раз в ~40с. */
     private fun heal(fails: Int) {
         val xrayOn = XrayConfigStore.exists(this)
-        when {
-            fails == 2 -> {
-                sbLog("[qartz] heal: туннель молчит — перезапускаю xray")
-                if (xrayOn) XrayProcess.start(this)
-            }
-            fails == 4 || (fails > 4 && fails % 10 == 4) -> {
-                sbLog("[qartz] heal: не помогло — пересобираю sing-box (fails=$fails)")
-                if (xrayOn) XrayProcess.start(this)
-                runCatching { reloadService() }.onFailure { sbLog("[qartz] heal: reload failed: ${it.message}") }
-            }
+        val periodicReload = fails == 4 || (fails > 4 && fails % 5 == 4)
+        val serviceMissing = boxService == null
+
+        if (xrayOn && (fails == 2 || periodicReload)) {
+            sbLog("[qartz] heal: перезапускаю xray (fails=$fails)")
+            runCatching { XrayProcess.start(this) }
+                .onFailure { sbLog("[qartz] heal: xray restart failed: ${it.message}") }
+        }
+        if (fails == 2) {
+            sbLog("[qartz] heal: туннель молчит — сбрасываю старые соединения")
+            runCatching { GatewayStatus.closeConnections() }
+                .onFailure { sbLog("[qartz] heal: closeConnections failed: ${it.message}") }
+        }
+        if (serviceMissing || periodicReload) {
+            sbLog("[qartz] heal: перезапускаю sing-box (fails=$fails, serviceMissing=$serviceMissing)")
+            runCatching { reloadService() }
+                .onFailure { sbLog("[qartz] heal: reload failed: ${it.message}") }
         }
     }
 
@@ -157,6 +230,9 @@ class QartzVpnService :
 
     @Volatile
     private var underlyingNetwork: Network? = null
+
+    @Volatile
+    private var lastNetworkHandle: Long = -1L
 
     @Volatile
     private var lastSubRefreshOkAt = 0L
@@ -171,6 +247,7 @@ class QartzVpnService :
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            setWantConnected(false)
             stopVpn()
             return START_NOT_STICKY
         }
@@ -188,10 +265,15 @@ class QartzVpnService :
                     }.onFailure { sbLog("[qartz] reload failed: ${it.message}") }
                 }
             }
+            return if (isWantConnected()) START_STICKY else START_NOT_STICKY
+        }
+        if (intent == null && !isWantConnected()) {
+            stopSelfCompat()
             return START_NOT_STICKY
         }
+        setWantConnected(true)
         startForegroundCompat()
-        if (running) return START_NOT_STICKY
+        if (running) return START_STICKY
         running = true
         VpnState.set(VpnState.Stage.Connecting, "")
         scope.launch {
@@ -206,17 +288,29 @@ class QartzVpnService :
                 // sing-box routes into it.
                 val xrayOn = XrayConfigStore.exists(this@QartzVpnService)
                 if (xrayOn) {
-                    XrayProcess.start(this@QartzVpnService)
+                    runCatching { XrayProcess.start(this@QartzVpnService) }
+                        .onFailure { sbLog("[qartz] xray start failed: ${it.message ?: it.javaClass.simpleName}") }
                     delay(500)
                 }
                 runCatching { logFile(this@QartzVpnService).writeText("") }
                 sbLog("[qartz] starting sing-box (xray=$xrayOn, alive=${XrayProcess.isAlive()})")
-                startService(instrumentedConfig(config))
-                sbLog("[qartz] sing-box service started")
-                // Tunnel is up; only report "Connected" once traffic actually flows through it.
-                VpnState.set(VpnState.Stage.Connecting, "")
+                try {
+                    startService(instrumentedConfig(config))
+                    sbLog("[qartz] sing-box service started")
+                } catch (e: Exception) {
+                    Log.e(TAG, "sing-box start failed", e)
+                    if (isVpnPermissionFailure(e) || !isNetworkStartFailure(e)) {
+                        sbLog("[qartz] start FAILED: ${e.message ?: e}")
+                        fail(e.message ?: e.toString())
+                        return@launch
+                    }
+                    sbLog("[qartz] сеть недоступна на старте — откладываю запуск sing-box: ${e.message ?: e.javaClass.simpleName}")
+                }
+                // Tunnel is up (or waiting for network); only report "Connected" once traffic actually flows through it.
+                VpnState.set(VpnState.Stage.Connecting, if (boxService == null) "ожидание сети…" else "")
                 startConnectivityMonitor()
-                GatewayStatus.start() // read the active urltest member for heartbeat reporting
+                runCatching { GatewayStatus.start() }
+                    .onFailure { sbLog("[qartz] GatewayStatus start failed: ${it.message}") }
                 RouteSteer.log = { sbLog(it) }
                 RouteSteer.start(this@QartzVpnService) // выбор маршрута по пингу и нагрузке шлюзов
             } catch (e: Exception) {
@@ -225,7 +319,7 @@ class QartzVpnService :
                 fail(e.message ?: e.toString())
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     /** amnezia-box libbox service model: NewService(config, platform) → Start; a CommandServer with
@@ -234,9 +328,15 @@ class QartzVpnService :
     private fun startService(config: String) {
         val bs = Libbox.newService(config, this)
         val cs = Libbox.newCommandServer(this, 300)
-        cs.start()
-        bs.start()
-        cs.setService(bs)
+        try {
+            cs.start()
+            bs.start()
+            cs.setService(bs)
+        } catch (e: Exception) {
+            runCatching { bs.close() }
+            runCatching { cs.close() }
+            throw e
+        }
         boxService = bs
         commandServer = cs
     }
@@ -246,10 +346,22 @@ class QartzVpnService :
     private fun reloadService() {
         val cfg = instrumentedConfig(ConfigStore.load(this))
         runCatching { boxService?.close() }
+        boxService = null
         val bs = Libbox.newService(cfg, this)
-        bs.start()
-        commandServer?.setService(bs)
-        boxService = bs
+        try {
+            bs.start()
+            val cs = commandServer ?: Libbox.newCommandServer(this, 300).also {
+                it.start()
+                commandServer = it
+            }
+            cs.setService(bs)
+            boxService = bs
+        } catch (e: Exception) {
+            runCatching { bs.close() }
+            boxService = null
+            sbLog("[qartz] service reload failed: ${e.message ?: e.javaClass.simpleName}")
+            throw e
+        }
         sbLog("[qartz] service reloaded onto current config")
         // новый sing-box — selector снова на первом члене: RouteSteer выбирает заново
         if (running) RouteSteer.start(this)
@@ -265,12 +377,11 @@ class QartzVpnService :
         runCatching { logFile(this).appendText(line + "\n") }
     }
 
-    // Report "Connected" only when a probe actually passes through the tunnel; flip back if it stops.
+    // Report "Connected" only when a real 64KB probe passes through the tunnel; keep TUN alive (kill switch) on loss.
     private fun startConnectivityMonitor() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             var connected = false
-            var everConnected = false
             lastSubRefreshOkAt = 0L
             lastSubAttemptAt = 0L
             val subRefreshMs = 6L * 60 * 60 * 1000  // периодический ре-пулл /sub раз в ~6ч, пока подключён
@@ -278,18 +389,20 @@ class QartzVpnService :
             var resubSeen = 0L  // последняя обработанная эпоха push-подписки (resub_at из /hb)
             var fails = 0
             var hbTick = 0
-            val startedAt = System.currentTimeMillis()
             registerWakeKick()
             while (isActive && running) {
                 // xray убит системой (часто после сна) — поднимаем сразу, не дожидаясь провала пробы
                 if (XrayConfigStore.exists(this@QartzVpnService) && !XrayProcess.isAlive()) {
                     sbLog("[qartz] xray не запущен — поднимаю")
-                    XrayProcess.start(this@QartzVpnService)
+                    runCatching { XrayProcess.start(this@QartzVpnService) }
+                        .onFailure { sbLog("[qartz] xray restart failed: ${it.message}") }
                     delay(500)
                 }
-                if (probeTunnel()) {
+                val probeOk = probeTunnel()
+                RouteSteer.tunnelAlive = probeOk
+                if (probeOk) {
                     fails = 0
-                    if (!connected) { connected = true; everConnected = true; VpnState.set(VpnState.Stage.Connected, "") }
+                    if (!connected) { connected = true; VpnState.set(VpnState.Stage.Connected, "") }
                     // Периодически перечитываем /sub ЧЕРЕЗ туннель: сразу при коннекте (с ретраем раз
                     // в 60с при ошибке) и далее раз в ~6ч.
                     val now = System.currentTimeMillis()
@@ -317,17 +430,16 @@ class QartzVpnService :
                     hbTick++
                 } else {
                     fails++
-                    if (everConnected) heal(fails)
+                    // Kill switch: не выключаем VPN при потере сети — держим TUN и постоянно восстанавливаемся.
+                    if (fails >= 2 || boxService == null) heal(fails)
+                    val waitMsg = if (currentUnderlyingNetwork() == null) "ожидание сети…" else "нет ответа через туннель…"
                     if (connected) {
                         if (fails >= 2) {
                             connected = false
-                            VpnState.set(VpnState.Stage.Connecting, "нет ответа через туннель…")
+                            VpnState.set(VpnState.Stage.Connecting, waitMsg)
                         }
-                    } else if (!everConnected && System.currentTimeMillis() - startedAt > 45000L) {
-                        // No route ever came up — be honest instead of spinning forever.
-                        sbLog("[qartz] no route came up within 45s — reporting honest failure")
-                        fail(getString(R.string.activate_no_route))
-                        return@launch
+                    } else {
+                        VpnState.set(VpnState.Stage.Connecting, waitMsg)
                     }
                 }
                 withTimeoutOrNull(if (connected) 15000L else 4000L) { kick.receive() }
@@ -456,18 +568,46 @@ class QartzVpnService :
         }
     }
 
-    private fun probeTunnel(): Boolean = try {
-        val c = (URL("http://www.gstatic.com/generate_204").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5000
-            readTimeout = 5000
-            instanceFollowRedirects = false
-            requestMethod = "GET"
+    private fun probePayload(url: String, useRange: Boolean): Pair<Boolean, String> {
+        var total = 0
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 6000
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                setRequestProperty("Accept-Encoding", "identity")
+                if (useRange) setRequestProperty("Range", "bytes=0-${PROBE_MIN_BYTES - 1}")
+            }
+            val code = connection.responseCode
+            if (code !in 200..299) return false to "HTTP $code"
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(8192)
+                while (total < PROBE_MIN_BYTES) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                }
+            }
+            if (total >= PROBE_MIN_BYTES) true to "$total/$PROBE_MIN_BYTES Б"
+            else false to "оборвано на $total/$PROBE_MIN_BYTES Б"
+        } catch (e: Exception) {
+            val reason = e.message ?: e.javaClass.simpleName
+            if (total > 0) false to "оборвано на $total/$PROBE_MIN_BYTES Б: $reason"
+            else false to reason
+        } finally {
+            connection?.disconnect()
         }
-        val code = c.responseCode
-        c.disconnect()
-        code == 204 || code in 200..299
-    } catch (e: Exception) {
-        false
+    }
+
+    private fun probeTunnel(): Boolean {
+        val r1 = probePayload(PROBE_URL_PRIMARY, useRange = false)
+        if (r1.first) return true
+        val r2 = probePayload(PROBE_URL_FALLBACK, useRange = true)
+        if (r2.first) return true
+        sbLog("[qartz] probeTunnel не прошла: cf=${r1.second}; google=${r2.second}")
+        return false
     }
 
     private fun stopVpn() {
@@ -507,6 +647,7 @@ class QartzVpnService :
     }
 
     override fun onRevoke() {
+        setWantConnected(false)
         stopVpn()
     }
 
@@ -815,8 +956,24 @@ class QartzVpnService :
             .build()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                val changed = lastNetworkHandle != -1L && lastNetworkHandle != handle
+                lastNetworkHandle = handle
                 pushDefaultInterface(listener, network)
-                kick.trySend(Unit) // новая сеть — сразу проверить, живы ли соединения туннеля
+                if (changed && running) {
+                    sbLog("[qartz] сеть изменилась ($handle) — сбрасываю сокеты и перезапускаю xray")
+                    scope.launch {
+                        runCatching { GatewayStatus.closeConnections() }
+                            .onFailure { sbLog("[qartz] network change: closeConnections failed: ${it.message}") }
+                        if (XrayConfigStore.exists(this@QartzVpnService)) {
+                            runCatching { XrayProcess.start(this@QartzVpnService) }
+                                .onFailure { sbLog("[qartz] network change: xray restart failed: ${it.message}") }
+                        }
+                        kick.trySend(Unit)
+                    }
+                } else {
+                    kick.trySend(Unit) // новая сеть — сразу проверить, живы ли соединения туннеля
+                }
             }
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
                 pushDefaultInterface(listener, network)
@@ -824,6 +981,11 @@ class QartzVpnService :
             override fun onLost(network: Network) {
                 if (underlyingNetwork == network) underlyingNetwork = null
                 listener.updateDefaultInterface("", -1, false, false)
+                if (running) {
+                    sbLog("[qartz] сеть потеряна — держу TUN (kill switch) и жду возврата сети")
+                    RouteSteer.tunnelAlive = false
+                    VpnState.set(VpnState.Stage.Connecting, "ожидание сети…")
+                }
             }
         }
         networkCallback = callback
@@ -857,6 +1019,7 @@ class QartzVpnService :
         networkCallback?.let { runCatching { App.connectivity.unregisterNetworkCallback(it) } }
         networkCallback = null
         underlyingNetwork = null
+        lastNetworkHandle = -1L
     }
 
     private fun pushDefaultInterface(listener: InterfaceUpdateListener, network: Network) {

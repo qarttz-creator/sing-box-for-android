@@ -73,6 +73,7 @@ object RouteSteer {
     }
 
     @Volatile private var running = false
+    @Volatile var tunnelAlive: Boolean = false
     @Volatile private var gen = 0 // поколение цикла: перезапуск не оставляет старый поток крутиться
     private var seat: Seat? = null
     private var names: Map<String, String> = emptyMap()
@@ -98,6 +99,7 @@ object RouteSteer {
 
     fun stop() {
         running = false
+        tunnelAlive = false
         seat = null
     }
 
@@ -113,16 +115,26 @@ object RouteSteer {
         val cur = seat
         val curRoute = cur?.let { s -> routes.firstOrNull { it.tag == s.tag } }
 
-        // 1) посадка: впервые или текущий мёртв (подряд DEAD_AFTER замеров)
-        if (cur == null || curRoute == null || run {
-                if (curRoute.alive) cur.deadStreak = 0 else cur.deadStreak++
-                cur.deadStreak >= DEAD_AFTER
-            }) {
+        // 1) посадка: впервые или текущий отсутствует в результатах замера
+        if (cur == null || curRoute == null) {
             val target = pickSeat(routes) ?: return
             switchTo(target, closeOld = true)
             return
         }
-        if (!curRoute.alive) return // одна неудачная проба — терпим
+        if (!curRoute.alive) {
+            if (tunnelAlive) {
+                // Реальный 64 КБ трафик через TUN идёт — промах urltest на мобильной сети игнорируем
+                cur.deadStreak = 0
+                return
+            }
+            cur.deadStreak++
+            if (cur.deadStreak >= DEAD_AFTER) {
+                val target = pickSeat(routes) ?: return
+                switchTo(target, closeOld = true)
+            }
+            return
+        }
+        cur.deadStreak = 0
 
         // 2) копим сглаженный пинг текущего; база — минимум первых замеров после посадки
         cur.recent.addLast(curRoute.delayMs)
